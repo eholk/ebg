@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1](https://github.com/eholk/ebg/compare/v0.7.0...v0.7.1) - 2026-12-04
+
+### Other
+
+- End page URLs with a slash
+- Update Rust to 1.100.1
+- Merge branch 'main' into dependabot/cargo/serde-1.0.229
+- Merge branch 'main' into dependabot/cargo/clap-4.5.60
+- Merge branch 'main' into dependabot/cargo/chrono-0.4.45
+- Merge branch 'main' into dependabot/cargo/rayon-1.12.0
+- *(deps)* bump serde from 1.0.228 to 1.0.229
+- *(deps)* bump clap from 4.5.53 to 4.5.60
+- *(deps)* bump chrono from 0.4.42 to 0.4.45
+- *(deps)* bump rayon from 1.11.0 to 1.12.0
+- *(deps)* bump tracing-subscriber from 0.3.22 to 0.3.23
+- Merge branch 'main' into dependabot/cargo/tokio-1.50.0
+- Merge branch 'main' into dependabot/cargo/quick-xml-0.42.0
+- *(deps)* bump tokio from 1.48.0 to 1.50.0
+- *(deps)* bump quick-xml from 0.38.4 to 0.42.0
+- Merge branch 'main' into dependabot/cargo/serde_json-1.0.151
+- Merge branch 'main' into dependabot/cargo/thiserror-2.0.20
+- Deduplicate external links per post
+- Add a landing skill for Delta
+- *(deps)* bump serde_json from 1.0.147 to 1.0.151
+- *(deps)* bump thiserror from 2.0.17 to 2.0.20
+- *(deps)* bump shlex from 1.3.0 to 2.0.1
+- *(deps)* bump async-walkdir from 0.2.0 to 2.1.0
+
 ## [0.7.0](https://github.com/eholk/ebg/compare/v0.6.2...v0.7.0) - 2026-01-02
 
 ### Other
