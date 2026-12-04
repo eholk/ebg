@@ -335,14 +335,20 @@ impl PageMetadata for PageSource {
     }
 }
 
+/// Returns the URL path for a page, relative to the site root.
+///
+/// Pages are written to `<url>/index.html`, so the URL ends in a slash. Without
+/// it, web servers redirect to the version that has one. The site's root page is
+/// the exception: its path is empty.
 fn url_from_page_path(path: &Path) -> PathBuf {
-    if path.file_stem().unwrap() == "index" {
-        path.parent().unwrap_or(Path::new("")).to_path_buf()
+    let parent = path.parent().unwrap_or(Path::new(""));
+    let page = if path.file_stem().unwrap() == "index" {
+        parent.to_path_buf()
     } else {
-        path.parent()
-            .unwrap_or(Path::new(""))
-            .join(path.file_stem().unwrap_or(OsStr::new("")))
-    }
+        parent.join(path.file_stem().unwrap_or(OsStr::new("")))
+    };
+    // Joining an empty path adds a trailing slash, unless `page` is empty too.
+    page.join("")
 }
 
 #[derive(Debug, Diagnostic, Error, PartialEq)]
@@ -494,17 +500,15 @@ Coming soon!
         );
     }
 
+    /// Compares strings because `Path` equality ignores trailing slashes.
     #[test]
-    fn url_from_path_path() {
-        assert_eq!(
-            super::url_from_page_path(Path::new("about.md")),
-            Path::new("about/")
-        );
+    fn page_url_has_trailing_slash() {
+        let url = |path| PageSource::from_string(path, SourceFormat::Markdown, "").url();
 
-        assert_eq!(
-            super::url_from_page_path(Path::new("archive/index.html")),
-            Path::new("archive/")
-        );
+        assert_eq!(url("about.md"), "about/");
+        assert_eq!(url("archive/index.html"), "archive/");
+        assert_eq!(url("papers/list.md"), "papers/list/");
+        assert_eq!(url("index.html"), "");
     }
 
     #[test]
