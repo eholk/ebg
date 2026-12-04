@@ -2,15 +2,15 @@
 # The actual versions are determined by the docker-release.yml workflow.
 #
 # To build manually with specific versions:
-#   docker build --build-arg RUST_VERSION=1.89.0 --build-arg EBG_VERSION=0.6.1 .
+#   docker build --build-arg RUST_VERSION=1.100.1 --build-arg EBG_VERSION=0.6.1 .
 
-ARG RUST_VERSION=1.89.0
+ARG RUST_VERSION=1.100.1
 FROM rust:${RUST_VERSION}
 
 ARG EBG_VERSION=latest
 
 RUN if [ "$EBG_VERSION" = "latest" ]; then \
-    cargo install ebg; \
+    cargo install --locked ebg; \
     else \
-    cargo install ebg --version "$EBG_VERSION"; \
+    cargo install --locked ebg --version "$EBG_VERSION"; \
     fi
