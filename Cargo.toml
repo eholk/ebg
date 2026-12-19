@@ -13,6 +13,7 @@ authors = ["Eric Holk <eric@theincredibleholk.org>"]
 bumpalo = "3"
 bytes = "1.12.2"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 email-address-parser = "2"
 futures = "0.3"

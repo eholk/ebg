@@ -18,11 +18,19 @@ use crate::{
 use clap::Args;
 use clap::ValueHint::DirPath;
 
-use self::{atom::generate_atom, sitemap::generate_sitemap, theme::create_template_engine};
+use self::{
+    atom::generate_atom,
+    redirects::generate_redirects,
+    robots::robots_txt,
+    sitemap::{SITEMAP_PATH, generate_sitemap},
+    theme::create_template_engine,
+};
 
 use rayon::prelude::*;
 
 mod atom;
+mod redirects;
+mod robots;
 mod sitemap;
 mod theme;
 
@@ -63,6 +71,11 @@ pub enum GeneratorError {
     ImportSiteMacros(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("rendering template")]
     RenderTemplate(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("`{from}` in `redirect_from` of {} is not a usable URL path", .page.display())]
+    #[diagnostic(help("use a path on this site, such as `/blog/2017/12/01/old-title/`"))]
+    InvalidRedirect { from: String, page: PathBuf },
+    #[error("redirect from `{from}` in {} would replace an existing page", .page.display())]
+    RedirectConflict { from: String, page: PathBuf },
 }
 
 pub trait Observer: Send + Sync {
@@ -139,6 +152,16 @@ impl<'a> GeneratorContext<'a> {
         // Copy raw files (those that don't need processing or generation)
         self.copy_raw_files(site)?;
 
+        // Write redirect pages for pages' old URLs
+        generate_redirects(site, &self.options.destination)?;
+
+        // Write a robots.txt, unless the site has its own
+        let robots = self.options.destination.join("robots.txt");
+        if !robots.exists() {
+            fs::write(&robots, robots_txt(site))
+                .map_err(|e| GeneratorError::WriteFile(robots, e))?;
+        }
+
         // Generate the atom feed
         generate_atom(
             site,
@@ -150,8 +173,8 @@ impl<'a> GeneratorContext<'a> {
         // Generate the sitemap
         generate_sitemap(
             site,
-            std::fs::File::create(self.options.destination.join("sitemap.xml"))
-                .map_err(|e| GeneratorError::CreateFile("sitemap.xml".into(), e))?,
+            std::fs::File::create(self.options.destination.join(SITEMAP_PATH))
+                .map_err(|e| GeneratorError::CreateFile(SITEMAP_PATH.into(), e))?,
         )
         .map_err(GeneratorError::SitemapError)?;
 

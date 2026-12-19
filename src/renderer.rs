@@ -138,7 +138,7 @@ impl<'a> PageMetadata for RenderedPageRef<'a> {
         self.source.url()
     }
 
-    fn publish_date(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+    fn publish_date(&self) -> Option<crate::index::Date> {
         self.source.publish_date()
     }
 
