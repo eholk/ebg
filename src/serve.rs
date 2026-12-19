@@ -1,14 +1,14 @@
 use std::{convert::Infallible, net::SocketAddr, path::Path, time::Instant};
 
+use bytes::Bytes;
 use clap::Args;
 use ebg::{
     generator::{GeneratorContext, Options},
     index::SiteIndex,
 };
-use hyper::{
-    Body, Method, Request, Response, Server, StatusCode,
-    service::{make_service_fn, service_fn},
-};
+use http_body_util::Full;
+use hyper::{Method, Request, Response, StatusCode, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
 use miette::IntoDiagnostic;
 use notify::{Event, RecursiveMode, Watcher};
 use thiserror::Error;
@@ -88,7 +88,8 @@ pub(crate) async fn serve(options: ServerOptions) -> miette::Result<()> {
         .into_diagnostic()?;
 
     // FIXME: Watch for file changes and rebuild the site if it changes.
-    let generate = tokio::spawn(async move {
+    // This runs for as long as the server below does.
+    tokio::spawn(async move {
         loop {
             match recv.recv().await {
                 Some(GeneratorMessage::Rebuild) => (),
@@ -139,27 +140,33 @@ pub(crate) async fn serve(options: ServerOptions) -> miette::Result<()> {
     // FIXME: we probably don't want to actually leak this...
     let serve_path = Box::leak(Box::new(options.build_opts.destination)).as_path();
 
-    println!("Listening on http://{addr}");
-    Server::bind(&addr)
-        .serve(make_service_fn(
-            |_conn: &hyper::server::conn::AddrStream| async move {
-                Ok::<_, Infallible>(service_fn(move |req| async move {
-                    match handle_request(req, serve_path).await {
-                        Ok(response) => Ok(response),
-                        Err(e) => generate_error_response(e).await,
-                    }
-                }))
-            },
-        ))
+    let listener = tokio::net::TcpListener::bind(addr)
         .await
         .into_diagnostic()?;
-
-    generate.await.into_diagnostic()?;
-
-    Ok(())
+    println!("Listening on http://{addr}");
+    loop {
+        let (stream, _) = listener.accept().await.into_diagnostic()?;
+        tokio::spawn(async move {
+            let service = service_fn(move |req| async move {
+                match handle_request(req, serve_path).await {
+                    Ok(response) => Ok::<_, Infallible>(response),
+                    Err(e) => generate_error_response(e).await,
+                }
+            });
+            if let Err(e) = http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .await
+            {
+                debug!("error serving connection: {e}");
+            }
+        });
+    }
 }
 
-async fn handle_request(req: Request<Body>, site: &Path) -> Result<Response<Body>, ServerError> {
+async fn handle_request<B: std::fmt::Debug>(
+    req: Request<B>,
+    site: &Path,
+) -> Result<Response<Full<Bytes>>, ServerError> {
     debug!(?req);
 
     let response = if req.method() == Method::GET {
@@ -189,7 +196,7 @@ async fn handle_request(req: Request<Body>, site: &Path) -> Result<Response<Body
     Ok(response)
 }
 
-async fn serve_path(path: &Path) -> Result<Response<Body>, ServerError> {
+async fn serve_path(path: &Path) -> Result<Response<Full<Bytes>>, ServerError> {
     let mut response = Response::builder();
     if let Some(mime) = guess_mime_type_from_path(path) {
         debug!("guessed mime type `{mime}`");
@@ -221,7 +228,7 @@ fn guess_mime_type_from_path(path: &Path) -> Option<&'static str> {
     }
 }
 
-async fn generate_error_response(e: ServerError) -> Result<Response<Body>, Infallible> {
+async fn generate_error_response(e: ServerError) -> Result<Response<Full<Bytes>>, Infallible> {
     let body = format!("{e}");
     let status = match e {
         ServerError::PathNotFound(_) => StatusCode::NOT_FOUND,
@@ -244,7 +251,8 @@ mod test {
         path::{Path, PathBuf},
     };
 
-    use hyper::{Request, StatusCode, body::to_bytes};
+    use http_body_util::BodyExt;
+    use hyper::{Request, StatusCode};
     use miette::IntoDiagnostic;
 
     use crate::serve::{ServerError, guess_mime_type_from_path, handle_request};
@@ -271,7 +279,7 @@ mod test {
 
         let req = Request::builder()
             .uri("/index.html")
-            .body("".into())
+            .body(())
             .into_diagnostic()?;
 
         let res = handle_request(req, &site).await.into_diagnostic()?;
@@ -287,9 +295,12 @@ mod test {
 
 </html>";
         // Read the body but replace line endings to deal with platform differences.
-        let body = to_bytes(res.into_body())
+        let body = res
+            .into_body()
+            .collect()
             .await
             .into_diagnostic()?
+            .to_bytes()
             .lines()
             .map(Result::unwrap)
             .collect::<Vec<_>>()
@@ -304,10 +315,7 @@ mod test {
     async fn get_index() -> miette::Result<()> {
         let site = test_site();
 
-        let req = Request::builder()
-            .uri("/")
-            .body("".into())
-            .into_diagnostic()?;
+        let req = Request::builder().uri("/").body(()).into_diagnostic()?;
 
         let res = handle_request(req, &site).await.into_diagnostic()?;
 
@@ -322,9 +330,12 @@ mod test {
 
 </html>";
         // Read the body but replace line endings to deal with platform differences.
-        let body = to_bytes(res.into_body())
+        let body = res
+            .into_body()
+            .collect()
             .await
             .into_diagnostic()?
+            .to_bytes()
             .lines()
             .map(Result::unwrap)
             .collect::<Vec<_>>()
@@ -341,7 +352,7 @@ mod test {
 
         let req = Request::builder()
             .uri("/not-found")
-            .body("".into())
+            .body(())
             .into_diagnostic()?;
 
         let res = handle_request(req, &site).await;

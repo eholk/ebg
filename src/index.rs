@@ -20,7 +20,7 @@ mod page;
 mod wayback_links;
 
 pub use links::{LinkDest, LinkDestError};
-pub use page::{PageKind, PageMetadata, PageSource, SourceFormat};
+pub use page::{Date, PageKind, PageMetadata, PageSource, SourceFormat};
 pub use wayback_links::{WaybackLink, WaybackLinks, WaybackLinksError};
 
 use crate::wayback::Snapshot;
@@ -48,6 +48,13 @@ pub struct Config {
     pub theme_opts: serde_json::Value,
 
     pub wayback: Option<WaybackConfig>,
+
+    /// The timezone posts are written in, such as `America/Los_Angeles`.
+    ///
+    /// Dates without an offset are read in this timezone, and post dates
+    /// (including the date in a post's URL) are shown in it. Posts can
+    /// override it with `timezone` in their frontmatter. Defaults to UTC.
+    pub timezone: Option<chrono_tz::Tz>,
 }
 
 #[derive(Deserialize, Default)]
@@ -127,7 +134,7 @@ impl SiteIndex {
         )
         .map_err(|e| IndexError::ParsingConfigFile(Box::new(e)))?;
 
-        let mut pages = vec![];
+        let mut pages: Vec<PageSource> = vec![];
         let mut raw_files = Vec::new();
 
         pages.extend(
@@ -145,6 +152,12 @@ impl SiteIndex {
                     pages.extend(new_pages.into_iter());
                     raw_files.extend(files.into_iter());
                 }
+            }
+        }
+
+        if let Some(tz) = config.timezone {
+            for page in &mut pages {
+                page.set_site_timezone(tz);
             }
         }
 
@@ -202,7 +215,10 @@ impl SiteIndex {
     ///
     /// This generally shouldn't be needed since pages are loaded from the filesystem,
     /// but it can be helpful in building mock sites for testing.
-    pub fn add_page(&mut self, page: PageSource) {
+    pub fn add_page(&mut self, mut page: PageSource) {
+        if let Some(tz) = self.config.timezone {
+            page.set_site_timezone(tz);
+        }
         self.pages.push(page);
     }
 
@@ -480,6 +496,42 @@ mod test {
         let config: Config = toml::from_str(config).unwrap();
 
         assert_eq!(config.url, Some("https://example.com".to_string()));
+        assert_eq!(config.timezone, None);
+    }
+
+    #[test]
+    fn parse_timezone_config() {
+        let config: Config = toml::from_str(r#"timezone = "America/Los_Angeles""#).unwrap();
+        assert_eq!(config.timezone, Some(chrono_tz::Tz::America__Los_Angeles));
+
+        assert!(toml::from_str::<Config>(r#"timezone = "Not/A_Zone""#).is_err());
+    }
+
+    #[test]
+    fn site_timezone_sets_post_url() {
+        use crate::index::{PageMetadata, PageSource, SiteIndex, SourceFormat};
+
+        let post = |frontmatter: &str| {
+            PageSource::from_string(
+                "_posts/2017-11-30-clock.md",
+                SourceFormat::Markdown,
+                format!("---\nlayout: post\n{frontmatter}\n---\nHello"),
+            )
+        };
+        let late_night = "date: 2017-11-30T22:18:46-08:00";
+
+        let mut site = SiteIndex::default();
+        site.add_page(post(late_night));
+        assert_eq!(site.posts().next().unwrap().url(), "blog/2017/12/01/clock/");
+
+        let mut site = SiteIndex {
+            config: toml::from_str(r#"timezone = "America/Los_Angeles""#).unwrap(),
+            ..Default::default()
+        };
+        site.add_page(post(late_night));
+        site.add_page(post(&format!("{late_night}\ntimezone: Asia/Tokyo")));
+        let urls: Vec<_> = site.posts().map(|p| p.url()).collect();
+        assert_eq!(urls, ["blog/2017/11/30/clock/", "blog/2017/12/01/clock/"]);
     }
 
     #[test]

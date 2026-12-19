@@ -7,7 +7,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
+use chrono::{DateTime, Datelike, NaiveDate};
+use chrono_tz::Tz;
 use miette::Diagnostic;
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::Deserialize;
@@ -17,13 +18,15 @@ use tracing::debug;
 use url::Url;
 
 use self::parsing_helpers::{
-    deserialize_comma_separated_list, deserialize_date_opt, find_frontmatter_delimiter,
+    RawDate, deserialize_comma_separated_list, deserialize_date_opt, deserialize_one_or_many,
+    find_frontmatter_delimiter,
 };
 use super::LinkDest;
 
 pub(crate) mod parsing_helpers;
 
-type Date = DateTime<Utc>;
+/// A publish date, shown in the timezone the post was written in.
+pub type Date = DateTime<Tz>;
 
 #[derive(Deserialize, Debug)]
 pub struct FrontMatter {
@@ -32,7 +35,11 @@ pub struct FrontMatter {
     title: String,
     #[serde(default)]
     #[serde(deserialize_with = "deserialize_date_opt")]
-    date: Option<Date>,
+    date: Option<RawDate>,
+    /// The timezone this post was written in, such as `America/New_York`.
+    ///
+    /// This overrides the site's `timezone`.
+    timezone: Option<Tz>,
     #[allow(unused)]
     comments: Option<bool>,
     #[serde(default)]
@@ -50,6 +57,10 @@ pub struct FrontMatter {
     published: bool,
     #[serde(default = "default_true")]
     show_in_home: bool,
+    /// Old URL paths for this page, which redirect to its current URL.
+    #[serde(default)]
+    #[serde(deserialize_with = "deserialize_one_or_many")]
+    redirect_from: Vec<String>,
 }
 
 const fn default_true() -> bool {
@@ -92,6 +103,8 @@ pub struct PageSource {
     mainmatter: RangeFrom<usize>,
     parsed_frontmatter: Option<FrontMatter>,
     wayback_links: Option<super::WaybackLinks>,
+    /// The site's timezone, used when the frontmatter doesn't give one.
+    site_timezone: Tz,
 }
 
 impl PageSource {
@@ -179,7 +192,28 @@ impl PageSource {
             mainmatter,
             parsed_frontmatter,
             wayback_links: None,
+            site_timezone: Tz::UTC,
         }
+    }
+
+    /// Sets the timezone used for dates when the frontmatter doesn't give one.
+    pub fn set_site_timezone(&mut self, tz: Tz) {
+        self.site_timezone = tz;
+    }
+
+    /// Returns the old URL paths that should redirect to this page.
+    pub fn redirect_from(&self) -> &[String] {
+        self.parsed_frontmatter
+            .as_ref()
+            .map_or(&[], |frontmatter| frontmatter.redirect_from.as_slice())
+    }
+
+    /// Returns the timezone this page's dates are interpreted and shown in.
+    pub fn timezone(&self) -> Tz {
+        self.parsed_frontmatter
+            .as_ref()
+            .and_then(|frontmatter| frontmatter.timezone)
+            .unwrap_or(self.site_timezone)
     }
 
     pub fn raw_frontmatter(&self) -> Option<&str> {
@@ -293,7 +327,11 @@ pub trait PageMetadata {
     /// Returns the date and time the post was published.
     ///
     /// If the data is specified in the frontmatter, that date will be used,
-    /// otherwise the date will be inferred from the file name.
+    /// otherwise the date will be inferred from the file name. Returns `None`
+    /// if neither gives a date.
+    ///
+    /// The date is given in the page's timezone (see [`PageSource::timezone`]),
+    /// which also determines the date used in a post's URL.
     fn publish_date(&self) -> Option<Date>;
 
     /// Returns the name of the template that should be used with this page.
@@ -318,14 +356,15 @@ impl PageMetadata for PageSource {
     }
 
     fn publish_date(&self) -> Option<Date> {
-        let from_filename = {
+        let from_filename = || {
             let (date, _, _) = parse_filename(&self.source).unwrap();
-            Some(date)
+            date.map(RawDate::from)
         };
         self.parsed_frontmatter
             .as_ref()
             .and_then(|frontmatter| frontmatter.date)
-            .or(from_filename)
+            .or_else(from_filename)
+            .map(|date| date.resolve(self.timezone()))
     }
 
     fn template(&self) -> Option<&str> {
@@ -370,7 +409,9 @@ pub enum ParseFilenameError {
 /// `_posts/2022-10-14-hello-world.md`, or returns None if the file doesn't match
 /// the expected format.
 /// Also handles directory-based posts like `_posts/2022-10-14-hello-world/index.md`
-fn parse_filename(path: &Path) -> Result<(Date, SourceFormat, &str), ParseFilenameError> {
+fn parse_filename(
+    path: &Path,
+) -> Result<(Option<NaiveDate>, SourceFormat, &str), ParseFilenameError> {
     let kind = match path.extension().and_then(|ext| ext.to_str()) {
         Some("md" | "markdown") => SourceFormat::Markdown,
         Some("html" | "htm") => SourceFormat::Html,
@@ -404,34 +445,19 @@ fn parse_filename(path: &Path) -> Result<(Date, SourceFormat, &str), ParseFilena
     };
 
     match parse_date_from_filename(name_to_parse) {
-        Some((date, rest)) => Ok((date, kind, rest)),
-        None => Ok((
-            // FIXME: We should return an option rather than fabricating a date
-            DateTime::from_timestamp_millis(0).unwrap(),
-            kind,
-            name_to_parse,
-        )),
+        Some((date, rest)) => Ok((Some(date), kind, rest)),
+        None => Ok((None, kind, name_to_parse)),
     }
 }
 
 /// Attempts to parse a date from a file name and returns the date with the
 /// remainder of the filename
-fn parse_date_from_filename(filename: &str) -> Option<(Date, &str)> {
+fn parse_date_from_filename(filename: &str) -> Option<(NaiveDate, &str)> {
     let (year, rest) = filename.split_once('-')?;
     let (month, rest) = rest.split_once('-')?;
     let (day, rest) = rest.split_once('-')?;
     Some((
-        Local
-            .with_ymd_and_hms(
-                year.parse().ok()?,
-                month.parse().ok()?,
-                day.parse().ok()?,
-                0,
-                0,
-                0,
-            )
-            .single()?
-            .with_timezone(&Utc),
+        NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)?,
         rest,
     ))
 }
@@ -441,7 +467,8 @@ mod test {
     use crate::index::{SourceFormat, page::PageMetadata};
 
     use super::{FrontMatter, PageSource, parse_filename};
-    use chrono::{DateTime, Local, TimeZone, Utc};
+    use chrono::{NaiveDate, TimeZone};
+    use chrono_tz::Tz;
     use miette::IntoDiagnostic;
     use std::path::Path;
 
@@ -449,11 +476,7 @@ mod test {
     fn parse_bare_filename() {
         assert_eq!(
             parse_filename(Path::new("about.md")),
-            Ok((
-                DateTime::from_timestamp_millis(0).unwrap(),
-                SourceFormat::Markdown,
-                "about"
-            ))
+            Ok((None, SourceFormat::Markdown, "about"))
         );
     }
 
@@ -464,10 +487,7 @@ mod test {
                 &Path::new("_posts").join("2021-01-14-coming-soon-primitive-computing.md")
             ),
             Ok((
-                Local
-                    .with_ymd_and_hms(2021, 1, 14, 0, 0, 0)
-                    .unwrap()
-                    .with_timezone(&Utc),
+                NaiveDate::from_ymd_opt(2021, 1, 14),
                 SourceFormat::Markdown,
                 "coming-soon-primitive-computing"
             ))
@@ -490,13 +510,7 @@ Coming soon!
 
         assert_eq!(
             post.publish_date(),
-            Some(
-                Local
-                    .with_ymd_and_hms(2021, 1, 14, 0, 0, 0)
-                    .single()
-                    .unwrap()
-                    .with_timezone(&Utc)
-            )
+            Some(Tz::UTC.with_ymd_and_hms(2021, 1, 14, 0, 0, 0).unwrap())
         );
     }
 
@@ -640,10 +654,7 @@ Hello, world!
         assert_eq!(
             parse_filename(Path::new("_post/2022-10-14-hello.md")),
             Ok((
-                Local
-                    .with_ymd_and_hms(2022, 10, 14, 0, 0, 0)
-                    .unwrap()
-                    .with_timezone(&Utc),
+                NaiveDate::from_ymd_opt(2022, 10, 14),
                 SourceFormat::Markdown,
                 "hello"
             ))
@@ -652,10 +663,7 @@ Hello, world!
         assert_eq!(
             parse_filename(Path::new("_post/2022-10-14-long-file-name.markdown")),
             Ok((
-                Local
-                    .with_ymd_and_hms(2022, 10, 14, 0, 0, 0)
-                    .unwrap()
-                    .with_timezone(&Utc),
+                NaiveDate::from_ymd_opt(2022, 10, 14),
                 SourceFormat::Markdown,
                 "long-file-name"
             ))
@@ -664,10 +672,7 @@ Hello, world!
         assert_eq!(
             parse_filename(Path::new("_post/2022-10-14-long-file-name.htm")),
             Ok((
-                Local
-                    .with_ymd_and_hms(2022, 10, 14, 0, 0, 0)
-                    .unwrap()
-                    .with_timezone(&Utc),
+                NaiveDate::from_ymd_opt(2022, 10, 14),
                 SourceFormat::Html,
                 "long-file-name"
             ))
@@ -676,10 +681,7 @@ Hello, world!
         assert_eq!(
             parse_filename(Path::new("_post/2022-10-14-long-file-name.html")),
             Ok((
-                Local
-                    .with_ymd_and_hms(2022, 10, 14, 0, 0, 0)
-                    .unwrap()
-                    .with_timezone(&Utc),
+                NaiveDate::from_ymd_opt(2022, 10, 14),
                 SourceFormat::Html,
                 "long-file-name"
             ))
@@ -692,10 +694,7 @@ Hello, world!
         assert_eq!(
             parse_filename(Path::new("_posts/2022-10-14-hello-world/index.md")),
             Ok((
-                Local
-                    .with_ymd_and_hms(2022, 10, 14, 0, 0, 0)
-                    .unwrap()
-                    .with_timezone(&Utc),
+                NaiveDate::from_ymd_opt(2022, 10, 14),
                 SourceFormat::Markdown,
                 "hello-world"
             ))
@@ -707,10 +706,7 @@ Hello, world!
         assert_eq!(
             parse_filename(Path::new("_posts/2023-11-08-new-post/index.md")),
             Ok((
-                Local
-                    .with_ymd_and_hms(2023, 11, 8, 0, 0, 0)
-                    .unwrap()
-                    .with_timezone(&Utc),
+                NaiveDate::from_ymd_opt(2023, 11, 8),
                 SourceFormat::Markdown,
                 "new-post"
             ))
@@ -743,6 +739,27 @@ permalink: /about/
         );
         println!("frontmatter: {front:#?}");
         assert!(front.is_ok());
+    }
+
+    #[test]
+    fn parse_redirect_from() {
+        let page = |frontmatter: &str| {
+            PageSource::from_string(
+                "_posts/2017-11-30-clock.md",
+                SourceFormat::Markdown,
+                format!("---\nlayout: post\n{frontmatter}---\nHello"),
+            )
+        };
+
+        assert!(page("").redirect_from().is_empty());
+        assert_eq!(
+            page("redirect_from: /blog/old/\n").redirect_from(),
+            ["/blog/old/"]
+        );
+        assert_eq!(
+            page("redirect_from:\n  - /blog/a/\n  - /blog/b/\n").redirect_from(),
+            ["/blog/a/", "/blog/b/"]
+        );
     }
 
     #[test]

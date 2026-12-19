@@ -1,39 +1,91 @@
 use std::ops::Range;
 
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, ParseResult, Utc};
+use chrono::{
+    DateTime, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, ParseResult, TimeDelta, TimeZone,
+    Utc,
+};
+use chrono_tz::Tz;
 use serde::{Deserialize, Deserializer};
 use tracing::trace;
 
-use super::Date;
+/// A date as written in a post's frontmatter or filename.
+///
+/// Dates written with an offset (like `2017-11-30T22:18:46-08:00`) name an
+/// exact instant. Dates written without one (like `2012-11-27 19:40`, or the
+/// date in a post's filename) are wall-clock times, and only become an instant
+/// once we know which timezone they were written in. See [`RawDate::resolve`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RawDate {
+    Exact(DateTime<FixedOffset>),
+    Floating(NaiveDateTime),
+}
 
-pub fn deserialize_date_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Date>, D::Error> {
+impl RawDate {
+    /// Interprets this date in the timezone `tz`.
+    ///
+    /// Exact dates keep their instant but are shown in `tz`, so the calendar
+    /// date may change. Floating dates keep their wall-clock time.
+    pub fn resolve(self, tz: Tz) -> DateTime<Tz> {
+        match self {
+            RawDate::Exact(date) => date.with_timezone(&tz),
+            RawDate::Floating(date) => match tz.from_local_datetime(&date) {
+                LocalResult::Single(date) | LocalResult::Ambiguous(date, _) => date,
+                // The clocks skipped over this time when daylight saving time
+                // started, so move it forward past the gap.
+                LocalResult::None => tz
+                    .from_local_datetime(&(date + TimeDelta::hours(1)))
+                    .earliest()
+                    .unwrap_or_else(|| tz.from_utc_datetime(&date)),
+            },
+        }
+    }
+}
+
+impl From<NaiveDate> for RawDate {
+    fn from(date: NaiveDate) -> Self {
+        RawDate::Floating(date.and_hms_opt(0, 0, 0).unwrap())
+    }
+}
+
+pub fn deserialize_date_opt<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RawDate>, D::Error> {
     let s = <Option<String> as Deserialize>::deserialize(d)?;
-    let s = s.as_deref();
-    // TODO: support optional timezone information
-    let date = s
+    s.as_deref()
         .map(date_from_str)
         .transpose()
-        .map_err(serde::de::Error::custom)?;
-    Ok(date)
+        .map_err(serde::de::Error::custom)
 }
 
-pub fn deserialize_date<'de, D: Deserializer<'de>>(d: D) -> Result<Date, D::Error> {
+/// Deserializes a date, reading dates without an offset as UTC.
+pub fn deserialize_date<'de, D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
     let date = deserialize_date_opt(d)?;
-    Ok(date.ok_or_else(|| serde::de::Error::custom("missing date"))?)
+    Ok(date
+        .ok_or_else(|| serde::de::Error::custom("missing date"))?
+        .resolve(Tz::UTC)
+        .with_timezone(&Utc))
 }
 
-fn date_from_str(s: &str) -> ParseResult<Date> {
+fn date_from_str(s: &str) -> ParseResult<RawDate> {
     DateTime::parse_from_rfc3339(s)
         .or_else(|_| DateTime::parse_from_str(s, "%F %T %z"))
-        .map(|date| date.with_timezone(&Utc))
-        .or_else(|_| {
-            NaiveDateTime::parse_from_str(s, "%F %R")
-                .map(|date| date.and_local_timezone(Local).unwrap().with_timezone(&Utc))
-        })
-        .or_else(|_| {
-            NaiveDate::parse_from_str(s, "%F")
-                .map(|date| date.and_hms_opt(0, 0, 0).unwrap().and_utc())
-        })
+        .or_else(|_| DateTime::parse_from_str(s, "%F %R %z"))
+        .map(RawDate::Exact)
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%F %T").map(RawDate::Floating))
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%F %R").map(RawDate::Floating))
+        .or_else(|_| NaiveDate::parse_from_str(s, "%F").map(RawDate::from))
+}
+
+/// Deserializes either a single string or a list of strings.
+pub fn deserialize_one_or_many<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
 }
 
 pub fn deserialize_comma_separated_list<'de, D: Deserializer<'de>>(
@@ -74,33 +126,32 @@ pub fn find_frontmatter_delimiter(s: &str) -> Option<Range<usize>> {
 
 #[cfg(test)]
 mod test {
-    use chrono::{FixedOffset, Local, NaiveDate, TimeZone, Utc};
+    use chrono::{FixedOffset, NaiveDate, TimeZone};
+    use chrono_tz::Tz;
     use miette::IntoDiagnostic;
 
-    use super::{date_from_str, find_frontmatter_delimiter};
+    use super::{RawDate, date_from_str, find_frontmatter_delimiter};
 
     #[test]
     fn parse_date_with_timezone() -> miette::Result<()> {
+        let pdt = FixedOffset::west_opt(7 * 3600).unwrap();
+
         let date = "2019-10-13T16:06:57-07:00";
         assert_eq!(
             date_from_str(date).into_diagnostic()?,
-            NaiveDate::from_ymd_opt(2019, 10, 13)
-                .unwrap()
-                .and_hms_opt(16, 6, 57)
-                .unwrap()
-                .and_local_timezone(FixedOffset::west_opt(7 * 3600).unwrap())
-                .unwrap()
+            RawDate::Exact(pdt.with_ymd_and_hms(2019, 10, 13, 16, 6, 57).unwrap())
         );
 
         let date = "2016-07-28 20:52:28 -0700";
         assert_eq!(
             date_from_str(date).into_diagnostic()?,
-            NaiveDate::from_ymd_opt(2016, 7, 28)
-                .unwrap()
-                .and_hms_opt(20, 52, 28)
-                .unwrap()
-                .and_local_timezone(FixedOffset::west_opt(7 * 3600).unwrap())
-                .unwrap()
+            RawDate::Exact(pdt.with_ymd_and_hms(2016, 7, 28, 20, 52, 28).unwrap())
+        );
+
+        let date = "2016-07-28 20:52 -0700";
+        assert_eq!(
+            date_from_str(date).into_diagnostic()?,
+            RawDate::Exact(pdt.with_ymd_and_hms(2016, 7, 28, 20, 52, 0).unwrap())
         );
 
         Ok(())
@@ -108,20 +159,71 @@ mod test {
 
     #[test]
     fn parse_legacy_date() -> miette::Result<()> {
-        let date = "2012-11-27 19:40";
-        let expected = Local
-            .with_ymd_and_hms(2012, 11, 27, 19, 40, 0)
+        let expected = NaiveDate::from_ymd_opt(2012, 11, 27)
             .unwrap()
-            .with_timezone(&Utc);
-        assert_eq!(date_from_str(date).into_diagnostic()?, expected);
+            .and_hms_opt(19, 40, 0)
+            .unwrap();
+        assert_eq!(
+            date_from_str("2012-11-27 19:40").into_diagnostic()?,
+            RawDate::Floating(expected)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parse_date_with_seconds_and_no_offset() -> miette::Result<()> {
+        let expected = NaiveDate::from_ymd_opt(2014, 5, 15)
+            .unwrap()
+            .and_hms_opt(16, 34, 10)
+            .unwrap();
+        assert_eq!(
+            date_from_str("2014-05-15 16:34:10").into_diagnostic()?,
+            RawDate::Floating(expected)
+        );
         Ok(())
     }
 
     #[test]
     fn parse_date_only() -> miette::Result<()> {
-        let date = "2012-11-27";
-        let expected = Utc.with_ymd_and_hms(2012, 11, 27, 0, 0, 0).unwrap();
-        assert_eq!(date_from_str(date).into_diagnostic()?, expected);
+        assert_eq!(
+            date_from_str("2012-11-27").into_diagnostic()?,
+            RawDate::from(NaiveDate::from_ymd_opt(2012, 11, 27).unwrap())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn exact_date_moves_to_local_day() -> miette::Result<()> {
+        let date = date_from_str("2017-11-30T22:18:46-08:00").into_diagnostic()?;
+        assert_eq!(
+            date.resolve(Tz::UTC).date_naive(),
+            NaiveDate::from_ymd_opt(2017, 12, 1).unwrap()
+        );
+        assert_eq!(
+            date.resolve(Tz::America__Los_Angeles).date_naive(),
+            NaiveDate::from_ymd_opt(2017, 11, 30).unwrap()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn floating_date_keeps_wall_clock_time() -> miette::Result<()> {
+        let date = date_from_str("2013-02-11 23:30").into_diagnostic()?;
+        assert_eq!(
+            date.resolve(Tz::America__New_York).to_rfc3339(),
+            "2013-02-11T23:30:00-05:00"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn floating_date_in_dst_gap() -> miette::Result<()> {
+        // 2:30am didn't happen in Los Angeles on 2024-03-10.
+        let date = date_from_str("2024-03-10 02:30").into_diagnostic()?;
+        assert_eq!(
+            date.resolve(Tz::America__Los_Angeles).to_rfc3339(),
+            "2024-03-10T03:30:00-07:00"
+        );
         Ok(())
     }
 

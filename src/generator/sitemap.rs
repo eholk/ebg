@@ -3,6 +3,7 @@
 //! This module generates XML sitemaps according to the sitemaps.org protocol.
 //! The generated sitemap includes:
 //! - Main site URL with high priority and daily change frequency
+//!   (the home page is listed once, as this entry)
 //! - All blog posts with last modification date and medium priority
 //! - All regular pages with lower priority
 //! - Category pages with medium priority
@@ -17,6 +18,9 @@ use quick_xml::{
     events::{BytesDecl, BytesText, Event::*},
 };
 use thiserror::Error;
+
+/// Where the sitemap is written, relative to the output directory.
+pub(crate) const SITEMAP_PATH: &str = "sitemap.xml";
 
 use crate::{
     index::{PageMetadata, SiteMetadata},
@@ -56,7 +60,7 @@ pub(crate) fn generate_sitemap(
                 |writer: &mut Writer<_>| -> Result<(), _> {
                     writer
                         .create_element("loc")
-                        .write_text_content(BytesText::new(site.base_url()))?;
+                        .write_text_content(BytesText::new(&format!("{}/", site.base_url())))?;
                     writer
                         .create_element("changefreq")
                         .write_text_content(BytesText::new("daily"))?;
@@ -69,6 +73,10 @@ pub(crate) fn generate_sitemap(
 
             // Add all pages (posts and regular pages)
             for page in site.all_pages() {
+                // The home page is the main site URL above.
+                if page.url().is_empty() {
+                    continue;
+                }
                 let page_url = format!("{}/{}", site.base_url(), page.url());
                 writer.create_element("url").write_inner_content(
                     |writer: &mut Writer<_>| -> Result<(), _> {
@@ -76,7 +84,8 @@ pub(crate) fn generate_sitemap(
                             .create_element("loc")
                             .write_text_content(BytesText::new(&page_url))?;
 
-                        // Add last modification date if available (for posts)
+                        // Add last modification date if available. Only pages
+                        // with a date in their frontmatter or filename have one.
                         if let Some(publish_date) = page.publish_date() {
                             writer
                                 .create_element("lastmod")
@@ -158,6 +167,13 @@ mod test {
             "---\ntitle: About\nlayout: page\n---\nAbout page content.",
         ));
 
+        // Add the home page, which is already listed as the main site URL
+        site_index.add_page(PageSource::from_string(
+            "index.html",
+            SourceFormat::Html,
+            "---\nlayout: home\n---\nHome page.",
+        ));
+
         let rendered_site = site_index.render().expect("Failed to render site");
 
         // Generate sitemap
@@ -171,11 +187,11 @@ mod test {
             r#"<?xml version="1.0" encoding="utf-8"?>"#,
             r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
             // Main site URL (should come first)
-            r#"<url><loc></loc><changefreq>daily</changefreq><priority>1.0</priority></url>"#,
+            r#"<url><loc>/</loc><changefreq>daily</changefreq><priority>1.0</priority></url>"#,
             // Blog post with date
             r#"<url><loc>/blog/2023/01/01/test-post/</loc><lastmod>2023-01-01</lastmod><changefreq>monthly</changefreq><priority>0.8</priority></url>"#,
             // Regular page
-            r#"<url><loc>/about/</loc><lastmod>1970-01-01</lastmod><changefreq>yearly</changefreq><priority>0.6</priority></url>"#,
+            r#"<url><loc>/about/</loc><changefreq>yearly</changefreq><priority>0.6</priority></url>"#,
             r#"</urlset>"#,
         ];
 
@@ -191,6 +207,13 @@ mod test {
                 }
             }
         }
+
+        assert_eq!(
+            sitemap_xml.matches("<loc>/</loc>").count(),
+            1,
+            "home page should be listed once: {sitemap_xml}"
+        );
+        assert!(!sitemap_xml.contains("<loc>/index"), "{sitemap_xml}");
 
         Ok(())
     }

@@ -37,5 +37,9 @@ This page describes the various supported configuration options.
   for more information.
 - `wayback`: Configuration for automatic external link archiving. See
   [Wayback](wayback.md) for more information.
+- `timezone`: The timezone your posts are written in, as a name from the
+  [tz database][tz], such as `"America/Los_Angeles"`. Defaults to UTC. See
+  [Post dates and timezones](index.md#post-dates-and-timezones).
 
 [tera-macros]: https://keats.github.io/tera/docs/#macros
+[tz]: https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
