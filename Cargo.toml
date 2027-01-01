@@ -35,7 +35,7 @@ serde_yaml = "0.9"
 slug = "0.1"
 syntect = "5"
 tempfile = "3"
-tera = "1"
+tera = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread"] }
 tokio-stream = { version = "0.1", features = ["fs"] }
